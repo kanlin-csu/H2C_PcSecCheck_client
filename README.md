@@ -58,6 +58,7 @@ Windows 版需以**系統管理員（Administrator）** 身份執行，Linux / m
 | 密碼原則 | 最短長度、最長期限、鎖定閾值 |
 | 網路設定 | 網卡、IP、子網遮罩、DNS |
 | 啟動項目 | Registry Run/RunOnce（HKLM/HKCU）、啟動資料夾、啟用/停用狀態 |
+| 排程工作 | 工作排程器：路徑、狀態、執行身分、權限等級、觸發條件、作者、命令；`\Microsoft\` 內建排程僅列出執行檔不在系統目錄或命令可疑者；偵測刪除 SD 的隱藏排程 |
 | 執行中程序 | 名稱、PID、父 PID、執行路徑、命令列、記憶體 |
 | 程序雜湊 | 各執行檔 SHA256 |
 | 網路連線 | netstat（TCP/UDP、狀態、程序對應） |
@@ -81,7 +82,7 @@ Windows 版需以**系統管理員（Administrator）** 身份執行，Linux / m
 | SSH 安全設定 | root login、password authentication、empty password、MaxAuthTries |
 | 防火牆 | ufw、firewalld、nftables、iptables / ip6tables 狀態與預設政策 |
 | 對外監聽服務 | `ss` / `netstat` 監聽與連線狀態 |
-| 啟動服務與排程 | systemd enabled services、crontab、`/etc/cron.*`、`/etc/rc.local` |
+| 啟動服務與排程 | systemd enabled services、systemd timer（含使用者層級，解析實際執行命令）、`/etc/crontab` 與 `/etc/cron.d` 逐行內容、各使用者 crontab（spool）、at 工作、`/etc/cron.{daily,…}`、`/etc/rc.local` |
 | 稽核與日誌 | auditd、auditctl 規則檢查 |
 | Kernel Hardening | sysctl 安全參數，如 ASLR、ip_forward、SYN cookies |
 | SELinux / AppArmor | MAC 保護機制狀態 |
@@ -116,7 +117,7 @@ Windows 版需以**系統管理員（Administrator）** 身份執行，Linux / m
 | 規則類別 | 觸發條件 | 嚴重度 |
 |---------|---------|--------|
 | `suspicious_process` | 程序執行於 Temp/Downloads/Public、命令列含 `-enc`/`IEX`、Office 衍生 PowerShell | High / Critical |
-| `suspicious_startup` | 啟動項目路徑可疑、命令含惡意關鍵字 | High / Critical |
+| `suspicious_startup` | 啟動項目 / 排程工作路徑可疑、命令含惡意關鍵字、排程以 LOLBin 下載遠端內容、隱藏排程（SD 遭刪除） | Info / High / Critical |
 | `suspicious_connection` | ESTABLISHED 連線至惡意 Port（4444/1337 等）、敏感 Port 對外監聽（445/3389/5985） | Low / Medium / High |
 | `account_anomaly` | 密碼永不到期、Administrator 帳號啟用、180 天未登入 | Low / Medium |
 | `password_policy` | 最短密碼長度 < 8、密碼永不過期、鎖定閾值 = 0 | Medium |
@@ -171,22 +172,23 @@ Windows 版需以**系統管理員（Administrator）** 身份執行，Linux / m
 4. 將產生的 `.h2cpc.zip` 繳交給資安健診人員
 
 ```
-[1/16]  取得系統資訊
-[2/16]  取得 Windows Defender 資訊
-[3/16]  取得已安裝更新
-[4/16]  取得已安裝程式
-[5/16]  取得使用者帳號
-[6/16]  取得密碼原則
-[7/16]  取得網路設定
-[8/16]  取得啟動項目
-[9/16]  取得執行中程序
-[10/16] 計算程序 SHA256 雜湊值
-[11/16] 取得網路連線狀態
-[12/16] 取得防火牆狀態
-[13/16] 取得 SMB 設定
-[14/16] 取得共用資料夾
-[15/16] 取得稽核原則
-[16/16] 取得 Hosts 檔案
+[1/17]  取得系統資訊
+[2/17]  取得 Windows Defender 資訊
+[3/17]  取得已安裝更新
+[4/17]  取得已安裝程式
+[5/17]  取得使用者帳號
+[6/17]  取得密碼原則
+[7/17]  取得網路設定
+[8/17]  取得啟動項目
+[9/17]  取得排程工作
+[10/17]  取得執行中程序
+[11/17] 計算程序 SHA256 雜湊值
+[12/17] 取得網路連線狀態
+[13/17] 取得防火牆狀態
+[14/17] 取得 SMB 設定
+[15/17] 取得共用資料夾
+[16/17] 取得稽核原則
+[17/17] 取得 Hosts 檔案
 ```
 
 ### Linux 版

@@ -4,8 +4,8 @@
 #   日後若要程式碼簽章，這裡的 CompanyName 最好與憑證主體一致。
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 0, 0),
-    prodvers=(2, 0, 0, 0),
+    filevers=(2, 3, 0, 0),
+    prodvers=(2, 3, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -21,12 +21,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'H2C'),
             StringStruct('FileDescription', 'H2C PC Security Check 資安健診工具'),
-            StringStruct('FileVersion', '2.0.0.0'),
+            StringStruct('FileVersion', '2.3.0.0'),
             StringStruct('InternalName', 'H2C_PcSecCheck'),
             StringStruct('LegalCopyright', 'Copyright (C) 2026 H2C'),
             StringStruct('OriginalFilename', 'H2C_PcSecCheck.exe'),
             StringStruct('ProductName', 'H2C PC Security Check'),
-            StringStruct('ProductVersion', '2.0.0.0')
+            StringStruct('ProductVersion', '2.3.0.0')
           ]
         )
       ]

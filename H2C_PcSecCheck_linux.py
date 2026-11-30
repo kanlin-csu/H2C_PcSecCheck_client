@@ -38,7 +38,7 @@ from openpyxl import Workbook
 
 from h2c_scoring import SCORING_VERSION, host_score  # 與 VANS 共用的計分模組
 
-TOOL_VERSION = "2.0.0"
+TOOL_VERSION = "2.1.0"
 SCHEMA_VERSION = "2"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -630,14 +630,181 @@ def get_network_settings() -> list[dict]:
     return result if result else [{"介面名稱": "無法取得", "IP位址": "", "子網前綴": "", "DNS server": ""}]
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 排程（cron / systemd timer / at，MITRE ATT&CK T1053）
+# 路徑設為模組常數，方便測試以 tmp_path 取代。
+# ─────────────────────────────────────────────────────────────────────────────
+_SYSTEM_CRONTAB = "/etc/crontab"
+_CRON_D_DIR     = "/etc/cron.d"
+# Debian/Ubuntu: /var/spool/cron/crontabs/<user>；RHEL/SUSE: /var/spool/cron/<user>、/var/spool/cron/tabs/<user>
+_CRON_SPOOL_DIRS = ("/var/spool/cron/crontabs", "/var/spool/cron/tabs", "/var/spool/cron")
+_AT_SPOOL_DIRS   = ("/var/spool/cron/atjobs", "/var/spool/at")
+_HOME_ROOTS      = ("/home", "/root")
+_MAX_SCHED_FILE  = 256 * 1024
+
+_CRON_ENV_LINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
+_AT_NOISE_LINE = re.compile(
+    r"^(#|[A-Za-z_][A-Za-z0-9_]*=|export\s|umask\s|cd\s|\}|echo 'Execution directory|"
+    r"\s*exit 1|marcinDELIMITER|SHELL=|OLDPWD)",
+)
+
+
+def _is_root() -> bool:
+    return getattr(os, "geteuid", lambda: -1)() == 0
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        if os.path.getsize(path) > _MAX_SCHED_FILE:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except (OSError, ValueError):
+        return None
+
+
+def _cron_lines(text: str) -> list[str]:
+    """crontab 內容 → 有效排程行（略過空行、註解、環境變數設定）。"""
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or _CRON_ENV_LINE.match(line):
+            continue
+        lines.append(line)
+    return lines
+
+
+def _get_cron_jobs() -> list[dict]:
+    data: list[dict] = []
+
+    # 系統 crontab 與 /etc/cron.d（內容逐行列出，命令才能被分析）
+    sources = [(_SYSTEM_CRONTAB, _SYSTEM_CRONTAB)]
+    if os.path.isdir(_CRON_D_DIR):
+        for fname in sorted(os.listdir(_CRON_D_DIR)):
+            fpath = os.path.join(_CRON_D_DIR, fname)
+            if os.path.isfile(fpath) and not fname.startswith("."):
+                sources.append((fpath, _CRON_D_DIR))
+    for fpath, label in sources:
+        text = _read_text(fpath) if os.path.isfile(fpath) else None
+        if text is None:
+            continue
+        for line in _cron_lines(text):
+            data.append({"來源": label, "名稱": f"{os.path.basename(fpath)}: {line[:50]}",
+                         "狀態": "啟用", "命令/路徑": line})
+
+    # 各使用者 crontab（需 root 才讀得到 spool）
+    for spool in _CRON_SPOOL_DIRS:
+        try:
+            entries = sorted(os.listdir(spool))
+        except OSError:
+            continue
+        for user in entries:
+            fpath = os.path.join(spool, user)
+            if not os.path.isfile(fpath) or user.startswith("."):
+                continue
+            text = _read_text(fpath)
+            if text is None:
+                continue
+            for line in _cron_lines(text):
+                data.append({"來源": f"crontab ({user})", "名稱": f"{user}: {line[:50]}",
+                             "狀態": "啟用", "命令/路徑": line})
+    if not _is_root():
+        # 非 root 讀不到其他人的 spool，至少列出目前使用者的 crontab -l
+        for line in _cron_lines(_run(["crontab", "-l"], timeout=5)):
+            data.append({"來源": "crontab (目前使用者)", "名稱": line[:60],
+                         "狀態": "啟用", "命令/路徑": line})
+    return data
+
+
+def _parse_exec_start(value: str) -> str:
+    """systemctl show -p ExecStart --value 的輸出 → 命令列（可能多個以 && 串接）。"""
+    argvs = re.findall(r"argv\[\]=([^;]*)", value or "")
+    if argvs:
+        return " && ".join(a.strip() for a in argvs if a.strip())
+    return (value or "").strip()
+
+
+def _unit_file_exec(path: str) -> str:
+    text = _read_text(path) or ""
+    cmds = [ln.split("=", 1)[1].strip() for ln in text.splitlines()
+            if ln.strip().startswith("ExecStart=") and "=" in ln]
+    return " && ".join(c for c in cmds if c)
+
+
+def _get_systemd_timers() -> list[dict]:
+    data: list[dict] = []
+    out = _run(["systemctl", "list-unit-files", "--type=timer", "--no-legend", "--no-pager"], timeout=10)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].endswith(".timer"):
+            continue
+        timer, state = parts[0], parts[1]
+        if state in ("masked", "bad"):
+            continue
+        service = _run(["systemctl", "show", timer, "-p", "Unit", "--value"], timeout=5).strip() \
+            or timer[:-len(".timer")] + ".service"
+        cmd = _parse_exec_start(_run(["systemctl", "show", service, "-p", "ExecStart", "--value"], timeout=5))
+        data.append({"來源": "systemd timer", "名稱": f"{timer} → {service}",
+                     "狀態": state, "命令/路徑": cmd})
+
+    # 使用者層級 timer（~/.config/systemd/user），不需 root 權限即可建立，常被用於常駐
+    for root in _HOME_ROOTS:
+        homes = [root] if root == "/root" else (
+            [os.path.join(root, d) for d in sorted(os.listdir(root))] if os.path.isdir(root) else [])
+        for home in homes:
+            udir = os.path.join(home, ".config", "systemd", "user")
+            try:
+                files = sorted(os.listdir(udir))
+            except OSError:
+                continue
+            for fname in files:
+                if not fname.endswith(".timer"):
+                    continue
+                svc = fname[:-len(".timer")] + ".service"
+                unit_text = _read_text(os.path.join(udir, fname)) or ""
+                m = re.search(r"^\s*Unit\s*=\s*(\S+)", unit_text, re.M)
+                if m:
+                    svc = m.group(1)
+                data.append({"來源": f"systemd user timer ({os.path.basename(home)})",
+                             "名稱": f"{fname} → {svc}", "狀態": "使用者設定",
+                             "命令/路徑": _unit_file_exec(os.path.join(udir, svc))})
+    return data
+
+
+def _at_job_command(text: str) -> str:
+    """at 工作檔前段是環境設定，最後才是實際命令。"""
+    cmds = [ln.strip() for ln in text.splitlines()
+            if ln.strip() and not _AT_NOISE_LINE.match(ln.strip())]
+    return "; ".join(cmds)
+
+
+def _get_at_jobs() -> list[dict]:
+    data: list[dict] = []
+    for spool in _AT_SPOOL_DIRS:
+        try:
+            files = sorted(os.listdir(spool))
+        except OSError:
+            continue
+        for fname in files:
+            fpath = os.path.join(spool, fname)
+            if fname.startswith(".") or not os.path.isfile(fpath):
+                continue
+            text = _read_text(fpath)
+            if text is None:
+                continue
+            data.append({"來源": f"at ({spool})", "名稱": fname, "狀態": "排程中",
+                         "命令/路徑": _at_job_command(text)})
+    return data
+
+
 def get_startup_items() -> list[dict]:
     data: list[dict] = []
 
-    # systemd enabled 服務
+    # systemd enabled 服務（.timer 由 _get_systemd_timers 另列，含觸發的命令）
     out = _run(["systemctl", "list-unit-files", "--state=enabled", "--no-legend", "--no-pager"], timeout=10)
     for line in out.splitlines():
         parts = line.split(None, 2)
-        if not parts:
+        if not parts or parts[0].endswith(".timer"):
             continue
         unit = parts[0]
         # 取得單元檔路徑
@@ -648,15 +815,13 @@ def get_startup_items() -> list[dict]:
                 path = pl.split("=", 1)[1]
         data.append({"來源": "systemd", "名稱": unit, "狀態": "啟用", "命令/路徑": path})
 
-    # crontab（root）
-    out = _run(["crontab", "-l"], timeout=5)
-    for line in out.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            data.append({"來源": "crontab (root)", "名稱": line[:60], "狀態": "啟用", "命令/路徑": line})
+    # 排程：crontab（系統 / cron.d / 各使用者）、systemd timer、at
+    data += _get_cron_jobs()
+    data += _get_systemd_timers()
+    data += _get_at_jobs()
 
-    # /etc/cron.*
-    for cron_dir in ["/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly"]:
+    # /etc/cron.{daily,hourly,weekly,monthly} 腳本（run-parts 執行）
+    for cron_dir in ["/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly"]:
         if os.path.isdir(cron_dir):
             for fname in sorted(os.listdir(cron_dir)):
                 fpath = os.path.join(cron_dir, fname)

@@ -38,7 +38,7 @@ from openpyxl import Workbook
 
 from h2c_scoring import SCORING_VERSION, host_score  # 與 VANS 共用的計分模組
 
-TOOL_VERSION = "2.2.0"
+TOOL_VERSION = "2.3.0"
 SCHEMA_VERSION = "2"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -822,6 +822,154 @@ def get_startup_items():
     return data
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 工作排程器（MITRE ATT&CK T1053.005）
+# ─────────────────────────────────────────────────────────────────────────────
+# 位於這些目錄下的執行檔視為「系統/已安裝程式」位置（\Microsoft\ 排程才用來降噪）
+_TRUSTED_EXEC_ROOTS = (
+    "c:\\windows\\",
+    "c:\\program files\\",
+    "c:\\program files (x86)\\",
+    "c:\\programdata\\microsoft\\windows defender\\",
+)
+# 排程命令中即使位於系統目錄也值得注意的特徵（LOLBin 下載 / 執行遠端內容）
+_SCHTASK_SUSPICIOUS = re.compile(
+    r"(-enc(odedcommand)?\s|\biex\b|invoke-expression|downloadstring|downloadfile|"
+    r"frombase64string|invoke-webrequest|net\.webclient|https?://|mshta|"
+    r"regsvr32\b.*\s/i:|certutil\b.*-urlcache|bitsadmin\b.*/transfer)",
+    re.IGNORECASE,
+)
+_LOLBIN_IN_CMD = re.compile(
+    r"\b(powershell|pwsh|mshta|wscript|cscript|rundll32|regsvr32|certutil|bitsadmin|cmd)(\.exe)?\b",
+    re.IGNORECASE,
+)
+
+_SCHTASK_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$tasks = New-Object System.Collections.ArrayList
+foreach ($t in Get-ScheduledTask) {
+    $acts = @($t.Actions | ForEach-Object {
+        $cls = $_.CimClass.CimClassName
+        if ($cls -eq 'MSFT_TaskExecAction') {
+            [PSCustomObject]@{ Type = 'Exec'; Execute = [string]$_.Execute; Arguments = [string]$_.Arguments }
+        } elseif ($cls -eq 'MSFT_TaskComHandlerAction') {
+            [PSCustomObject]@{ Type = 'ComHandler'; Execute = [string]$_.ClassId; Arguments = [string]$_.Data }
+        } else {
+            [PSCustomObject]@{ Type = ($cls -replace '^MSFT_Task', ''); Execute = ''; Arguments = '' }
+        }
+    })
+    $trs = @($t.Triggers | ForEach-Object { $_.CimClass.CimClassName -replace '^MSFT_Task', '' -replace 'Trigger$', '' })
+    $user = if ($t.Principal.UserId) { [string]$t.Principal.UserId } else { [string]$t.Principal.GroupId }
+    [void]$tasks.Add([PSCustomObject]@{
+        Path = [string]$t.TaskPath; Name = [string]$t.TaskName; State = [string]$t.State
+        Author = [string]$t.Author; User = $user; RunLevel = [string]$t.Principal.RunLevel
+        Hidden = [bool]$t.Settings.Hidden; Actions = $acts; Triggers = $trs
+    })
+}
+# 被刪除 SD（安全描述元）的排程不會出現在 Get-ScheduledTask，但仍會執行（Tarrask 手法）
+$treeOk = $false; $noSd = New-Object System.Collections.ArrayList
+try {
+    $keys = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree' -Recurse -ErrorAction Stop
+    $treeOk = $true
+    foreach ($k in $keys) {
+        if ($null -ne $k.GetValue('Id') -and $null -eq $k.GetValue('SD')) {
+            [void]$noSd.Add(($k.Name -replace '^.*\\TaskCache\\Tree', ''))
+        }
+    }
+} catch {}
+[PSCustomObject]@{ Tasks = @($tasks); TreeReadable = $treeOk; NoSD = @($noSd) } | ConvertTo-Json -Depth 5 -Compress
+"""
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def _exec_path(execute: str) -> str:
+    """排程 Execute 欄位 → 去引號、展開環境變數後的小寫路徑。"""
+    p = (execute or "").strip().strip('"')
+    return os.path.expandvars(p).lower()
+
+
+def _is_trusted_exec(execute: str) -> bool:
+    p = _exec_path(execute)
+    if not p:
+        return True
+    if "\\" not in p and "/" not in p:  # 只寫檔名（如 rundll32.exe），由系統 PATH 解析
+        return True
+    return p.startswith(_TRUSTED_EXEC_ROOTS)
+
+
+def _parse_scheduled_tasks(obj) -> "tuple[list, int]":
+    """將 _SCHTASK_PS 的 JSON 轉為報告列；回傳 (rows, 略過的 Microsoft 內建排程數)。
+
+    \\Microsoft\\ 底下的內建排程有數百個，只保留「執行檔不在系統目錄」或
+    「命令含可疑特徵」者（攻擊者常把惡意排程藏在仿冒的 Microsoft 路徑下）。
+    """
+    rows, skipped = [], 0
+    if not isinstance(obj, dict):
+        return rows, skipped
+
+    for t in _as_list(obj.get("Tasks")):
+        if not isinstance(t, dict):
+            continue
+        task_path = t.get("Path") or "\\"
+        full_name = task_path + (t.get("Name") or "")
+        actions = [a for a in _as_list(t.get("Actions")) if isinstance(a, dict)]
+        cmds = []
+        for a in actions:
+            if a.get("Type") == "Exec":
+                cmds.append(f'{a.get("Execute", "")} {a.get("Arguments", "")}'.strip())
+            elif a.get("Type") == "ComHandler":
+                cmds.append(f'[COM] {a.get("Execute", "")}')
+            elif a.get("Type"):
+                cmds.append(f'[{a.get("Type")}]')
+        cmd_text = " && ".join(cmds)
+
+        if task_path.lower().startswith("\\microsoft\\"):
+            exec_actions = [a for a in actions if a.get("Type") == "Exec"]
+            if (all(_is_trusted_exec(a.get("Execute", "")) for a in exec_actions)
+                    and not _SCHTASK_SUSPICIOUS.search(cmd_text)):
+                skipped += 1
+                continue
+
+        rows.append({
+            "來源":      "工作排程器",
+            "名稱":      full_name,
+            "狀態":      t.get("State") or "",
+            "執行身分":  t.get("User") or "",
+            "權限等級":  t.get("RunLevel") or "",
+            "觸發條件":  ", ".join(str(x) for x in _as_list(t.get("Triggers"))),
+            "作者":      t.get("Author") or "",
+            "隱藏":      "是" if t.get("Hidden") else "否",
+            "命令/路徑": cmd_text,
+        })
+
+    if obj.get("TreeReadable"):
+        for p in _as_list(obj.get("NoSD")):
+            rows.append({
+                "來源":      "工作排程器（登錄檔）",
+                "名稱":      str(p),
+                "狀態":      "無 SD（隱藏排程）",
+                "執行身分":  "", "權限等級": "", "觸發條件": "", "作者": "",
+                "隱藏":      "是",
+                "命令/路徑": "",
+            })
+    return rows, skipped
+
+
+def get_scheduled_tasks():
+    out = run_powershell(_SCHTASK_PS, timeout=120)
+    if not out.strip():
+        raise RuntimeError("Get-ScheduledTask 無輸出")
+    rows, skipped = _parse_scheduled_tasks(json.loads(out))
+    if skipped:
+        _print(f"    （已略過 {skipped} 個位於系統目錄的 Microsoft 內建排程）")
+    return rows
+
+
 def get_netstat():
     ps_cmd = r"""
 $pidMap = @{}
@@ -1437,7 +1585,47 @@ def _analyze_password_policy(password_policy):
     return findings
 
 
-def _analyze_startup_items(startup_items):
+def _analyze_scheduled_tasks(tasks):
+    """排程工作：沿用啟動項目規則，另加隱藏排程與 LOLBin 下載特徵。"""
+    findings = []
+    for item in tasks:
+        name = item.get("名稱", "")
+        cmd  = item.get("命令/路徑") or ""
+
+        if item.get("狀態") == "無 SD（隱藏排程）":
+            findings.append(_finding(
+                "suspicious_startup", 4,
+                f"偵測到隱藏排程（安全描述元遭刪除）: {name}",
+                "登錄檔 TaskCache\\Tree 中此排程缺少 SD 值，Get-ScheduledTask / 工作排程器看不到它，"
+                "但仍會依觸發條件執行，為已知惡意程式隱藏手法（如 Tarrask）。\n"
+                "【追查建議】\n"
+                f"reg query \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree{name}\"\n"
+                "以 Id 值至 TaskCache\\Tasks\\{Id} 查 Actions，並檢查 C:\\Windows\\System32\\Tasks 對應檔案。",
+                item,
+            ))
+            continue
+
+        own = _analyze_startup_items([item], label="排程工作")
+        findings += own
+        if not own and _SCHTASK_SUSPICIOUS.search(cmd) and _LOLBIN_IN_CMD.search(cmd):
+            findings.append(_finding(
+                "suspicious_startup", 3,
+                f"排程工作以系統工具下載或執行遠端內容: {name}",
+                f"執行身分: {item.get('執行身分', '')}\n觸發: {item.get('觸發條件', '')}\n"
+                f"命令: {cmd[:300]}",
+                item,
+            ))
+        elif item.get("隱藏") == "是" and not name.lower().startswith("\\microsoft\\"):
+            findings.append(_finding(
+                "suspicious_startup", 0,
+                f"非 Microsoft 排程設為隱藏: {name}",
+                f"作者: {item.get('作者', '')}\n命令: {cmd[:200]}\n請確認是否為已知軟體。",
+                item,
+            ))
+    return findings
+
+
+def _analyze_startup_items(startup_items, label="啟動項目"):
     findings = []
     for item in startup_items:
         cmd    = (item.get("命令/路徑") or "").lower()
@@ -1447,7 +1635,7 @@ def _analyze_startup_items(startup_items):
         if cmd and _SUSPICIOUS_PATHS.search(cmd):
             findings.append(_finding(
                 "suspicious_startup", 3,
-                f"啟動項目執行於可疑路徑: {name}",
+                f"{label}執行於可疑路徑: {name}",
                 f"來源: {source}\n命令: {item['命令/路徑']}",
                 item,
             ))
@@ -1461,7 +1649,7 @@ def _analyze_startup_items(startup_items):
                 if keyword in cmd:
                     findings.append(_finding(
                         "suspicious_startup", sev,
-                        f"啟動項目命令含可疑關鍵字: {name}",
+                        f"{label}命令含可疑關鍵字: {name}",
                         f"來源: {source}\n命令: {item['命令/路徑'][:200]}",
                         item,
                     ))
@@ -1655,6 +1843,7 @@ def analyze_findings(report_data):
         programs=report_data.get("已安裝程式", []),
     )
     findings += _analyze_startup_items(report_data.get("啟動項目", []))
+    findings += _analyze_scheduled_tasks(report_data.get("排程工作", []))
     findings += _analyze_firewall(report_data.get("防火牆狀態", []))
     findings += _analyze_smb(report_data.get("SMB狀態", []))
     findings += _analyze_shared_folders(report_data.get("共用資料夾", []))
@@ -1829,7 +2018,8 @@ def generate_html(computer_name, local_ip, report_data, findings, risk_score, ri
         ("密碼原則",         "pol_t",      report_data.get("密碼原則",        [])),
         ("網路設定",         "net_t",      report_data.get("網路設定",        [])),
         ("啟動項目",         "startup_t",  report_data.get("啟動項目",        [])),
-        ("執行中程序",       "proc_t",     report_data.get("執行中程序",      [])),
+        ("排程工作",         "task_t",     report_data.get("排程工作",        [])),
+        ("執行中程序",      "proc_t",     report_data.get("執行中程序",      [])),
         ("程序 SHA256 雜湊", "hash_t",     report_data.get("程序雜湊",        [])),
         ("防火牆狀態",       "fw_t",       report_data.get("防火牆狀態",      [])),
         ("SMB 設定",         "smb_t",      report_data.get("SMB狀態",         [])),
@@ -1980,7 +2170,9 @@ def generate_xlsx(report_data, findings):
          ["介面名稱", "IP位址", "子網遮罩", "DNS server"]),
         ("啟動項目",         report_data.get("啟動項目",         []),
          ["來源", "名稱", "狀態", "命令/路徑"]),
-        ("執行中程序",       report_data.get("執行中程序",       []),
+        ("排程工作",         report_data.get("排程工作",         []),
+         ["來源", "名稱", "狀態", "執行身分", "權限等級", "觸發條件", "作者", "隱藏", "命令/路徑"]),
+        ("執行中程序",      report_data.get("執行中程序",       []),
          ["程序名稱", "PID", "父PID", "執行路徑", "命令列", "記憶體(KB)"]),
         ("程序雜湊",         report_data.get("程序雜湊",         []), ["執行路徑", "SHA256"]),
         ("網路連線",         report_data.get("網路連線",         []),
@@ -2107,37 +2299,39 @@ def main():
     _print("=" * 56)
     _print("")
 
-    _print("[1/16] 取得系統資訊...")
+    _print("[1/17] 取得系統資訊...")
     system_info      = _safe("系統資訊", get_system_info)
-    _print("[2/16] 取得 Windows Defender 資訊...")
+    _print("[2/17] 取得 Windows Defender 資訊...")
     defender_info    = _safe("Windows Defender", get_defender_info)
-    _print("[3/16] 取得已安裝更新...")
+    _print("[3/17] 取得已安裝更新...")
     updates          = _safe("已安裝更新", get_installed_updates)
-    _print("[4/16] 取得已安裝程式...")
+    _print("[4/17] 取得已安裝程式...")
     programs         = _safe("已安裝程式", get_installed_programs)
-    _print("[5/16] 取得使用者帳號...")
+    _print("[5/17] 取得使用者帳號...")
     user_accounts    = _safe("使用者帳號", get_local_user_accounts)
-    _print("[6/16] 取得密碼原則...")
+    _print("[6/17] 取得密碼原則...")
     password_policy  = _safe("密碼原則", get_password_policy)
-    _print("[7/16] 取得網路設定...")
+    _print("[7/17] 取得網路設定...")
     network_settings = _safe("網路設定", get_network_settings)
-    _print("[8/16] 取得啟動項目...")
+    _print("[8/17] 取得啟動項目...")
     startup_items    = _safe("啟動項目", get_startup_items)
-    _print("[9/16] 取得執行中程序...")
+    _print("[9/17] 取得排程工作...")
+    scheduled_tasks  = _safe("排程工作", get_scheduled_tasks)
+    _print("[10/17] 取得執行中程序...")
     processes        = _safe("執行中程序", get_processes)
-    _print("[10/16] 計算程序 SHA256 雜湊值 (需要一些時間)...")
+    _print("[11/17] 計算程序 SHA256 雜湊值 (需要一些時間)...")
     process_hashes   = _safe("程序雜湊", get_process_hashes)
-    _print("[11/16] 取得網路連線狀態...")
+    _print("[12/17] 取得網路連線狀態...")
     netstat          = _safe("網路連線", get_netstat)
-    _print("[12/16] 取得防火牆狀態...")
+    _print("[13/17] 取得防火牆狀態...")
     firewall         = _safe("防火牆狀態", get_firewall_status)
-    _print("[13/16] 取得 SMB 設定...")
+    _print("[14/17] 取得 SMB 設定...")
     smb              = _safe("SMB 設定", get_smb_status)
-    _print("[14/16] 取得共用資料夾...")
+    _print("[15/17] 取得共用資料夾...")
     shared_folders   = _safe("共用資料夾", get_shared_folders)
-    _print("[15/16] 取得稽核原則...")
+    _print("[16/17] 取得稽核原則...")
     audit_policy     = _safe("稽核原則", get_audit_policy)
-    _print("[16/16] 讀取 hosts 檔案...")
+    _print("[17/17] 讀取 hosts 檔案...")
     hosts_file       = _safe("Hosts 檔案", get_hosts_file)
 
     report_data = {
@@ -2157,6 +2351,7 @@ def main():
         "密碼原則":         password_policy,
         "網路設定":         network_settings,
         "啟動項目":         startup_items,
+        "排程工作":         scheduled_tasks,
         "執行中程序":       processes,
         "程序雜湊":         process_hashes,
         "網路連線":         netstat,

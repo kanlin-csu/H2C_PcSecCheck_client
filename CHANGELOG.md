@@ -2,6 +2,27 @@
 
 格式依 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。v2.1.0 以前的變更請見 `git log` 與 `docs/dev-log/`。
 
+## [2.3.0] — 2026-11-30
+
+### Added
+- **Windows：新增「排程工作」收集與分析**（MITRE ATT&CK T1053.005）。原本只收 Registry Run 與啟動資料夾，惡意程式常用的工作排程器完全是盲區。
+  - 新收集器 `get_scheduled_tasks()`：路徑、狀態、執行身分、權限等級、觸發條件、作者、是否隱藏、Exec / COM 動作；HTML、XLSX、`report.json` 新增「排程工作」區段。
+  - `\Microsoft\` 內建排程（約 200 個）降噪：只保留執行檔不在 `C:\Windows`、`Program Files` 的，或命令含下載 / 編碼特徵的（攻擊者常偽裝成 Microsoft 路徑）。
+  - 讀取 `TaskCache\Tree` 偵測**刪除 SD 的隱藏排程**（Tarrask 手法，Get-ScheduledTask 看不到）→ Critical。
+  - 規則：沿用啟動項目規則（可疑路徑、`-enc`、`IEX`）；LOLBin（powershell / mshta / certutil…）搭配 URL / 下載特徵 → High；非 Microsoft 隱藏排程 → Info（不計分）。
+- **Linux：排程收集補強**（併入既有「啟動服務與排程」）。
+  - systemd timer：列出所有 timer 並解析其觸發 service 的 `ExecStart`（原本只有路徑、無命令可分析）；另掃使用者層級 `~/.config/systemd/user/*.timer`。
+  - `/etc/crontab`、`/etc/cron.d/*` 改為逐行列出內容（原本只列檔名，惡意命令無法被規則比對）。
+  - 各使用者 crontab：讀 `/var/spool/cron/{crontabs,tabs,}`（原本只有 root 的 `crontab -l`）；非 root 執行時退回 `crontab -l`。
+  - at 工作：`/var/spool/cron/atjobs`、`/var/spool/at`，擷取實際命令。
+
+### Changed
+- Windows 收集步驟由 16 步變 17 步（第 9 步為排程工作）。Linux 腳本版本 2.1.0。
+- `version.txt` 的 exe 版本資訊同步為 2.3.0（原本停在 2.0.0）。
+
+### Tests
+- 新增 `tests/test_win_schtasks.py`（9 項）、`tests/test_linux_schedule.py`（6 項）。
+
 ## [2.2.0] — 2026-11-25
 
 細節見 [dev-log #06](docs/dev-log/2026-11-25-06-unified-risk-scoring.md)；server 端對應 H2C_VANS v0.3.1（ADR-0013）。
