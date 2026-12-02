@@ -13,8 +13,8 @@
 ### Tests
 - `tests/test_win_pure.py` 新增 5 項（檔名偽造仍被標示、onefile 母子程序、無關父程序、改名 exe、自身不誤報）。
 
-### 待辦
-- `dist/H2C_PcSecCheck.exe` 尚未重建，需執行 `pyinstaller H2C_PcSecCheck.spec --noconfirm` 後提交。
+### Build
+- `dist/H2C_PcSecCheck.exe` 已以 Python 3.10.11 + PyInstaller 6.18.0 重建（版本資訊 2.3.1.0）。
 
 ## [2.3.0] — 2026-11-30
 
