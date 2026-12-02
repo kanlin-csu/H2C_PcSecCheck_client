@@ -317,5 +317,5 @@ You may obtain a copy of the License at
 |------|------|
 | 開發單位 | H2C 工作室 |
 | 開發者 | 甘霖老師 |
-| 版本 | v2.2.0 |
+| 版本 | v2.3.1 |
 | 授權 | Apache License 2.0 |

@@ -91,3 +91,47 @@ def test_calculate_risk_levels():
 def test_calculate_risk_same_category_does_not_saturate():
     # 舊公式 10 個 critical 即 100；新公式同類遞減，合計不超過最高那筆的 2 倍
     assert m.calculate_risk([_f(4)] * 10) == (80, "critical")
+
+
+# ── 掃描工具自我排除：只信任 PID，不信任程序名稱 ──
+def _proc(name, pid, ppid, path):
+    return {"程序名稱": name, "PID": pid, "父PID": ppid, "執行路徑": path, "命令列": ""}
+
+
+def _suspicious_path_titles(findings):
+    return [f["title"] for f in findings if "可疑路徑" in f["title"]]
+
+
+def test_self_exclusion_name_spoof_still_flagged():
+    # 惡意程式把檔名取成含 h2c_pcseccheck，不得因此躲過可疑路徑檢查
+    procs = [_proc("h2c_pcseccheck_evil.exe", 4242, 1, r"C:\Users\u\Downloads\h2c_pcseccheck_evil.exe")]
+    titles = _suspicious_path_titles(m._analyze_processes(procs, []))
+    assert any("h2c_pcseccheck_evil.exe" in t for t in titles)
+
+
+def test_self_pid_set_includes_onefile_bootloader_parent():
+    exe = r"C:\Users\u\Downloads\H2C_PcSecCheck.exe"
+    procs = [_proc("H2C_PcSecCheck.exe", 100, 1, exe),      # bootloader 母程序
+             _proc("H2C_PcSecCheck.exe", 200, 100, exe)]    # app 子程序（自身）
+    assert m._self_pid_set(procs, own_pid=200, own_exe=exe) == {200, 100}
+
+
+def test_self_pid_set_excludes_unrelated_parent():
+    # 父程序是另一支程式（例如從 Temp 啟動本工具的 launcher）→ 不豁免
+    procs = [_proc("launcher.exe", 100, 1, r"C:\Users\u\AppData\Local\Temp\launcher.exe"),
+             _proc("python.exe", 200, 100, r"C:\Python310\python.exe")]
+    assert m._self_pid_set(procs, own_pid=200, own_exe=r"C:\Python310\python.exe") == {200}
+
+
+def test_self_pid_set_renamed_exe_and_missing_from_list():
+    exe = r"C:\Users\u\Downloads\renamed.exe"
+    assert m._self_pid_set([_proc("renamed.exe", 200, 1, exe)], own_pid=200, own_exe=exe) == {200}
+    assert m._self_pid_set([], own_pid=200, own_exe=exe) == {200}
+
+
+def test_self_process_not_flagged(monkeypatch):
+    exe = r"C:\Users\u\Downloads\H2C_PcSecCheck.exe"
+    procs = [_proc("H2C_PcSecCheck.exe", 100, 1, exe), _proc("H2C_PcSecCheck.exe", 200, 100, exe)]
+    monkeypatch.setattr(m.os, "getpid", lambda: 200)
+    monkeypatch.setattr(m.sys, "executable", exe)
+    assert _suspicious_path_titles(m._analyze_processes(procs, [])) == []

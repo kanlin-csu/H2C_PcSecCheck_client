@@ -28,6 +28,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import json
 import winreg
 import platform
@@ -38,7 +39,7 @@ from openpyxl import Workbook
 
 from h2c_scoring import SCORING_VERSION, host_score  # 與 VANS 共用的計分模組
 
-TOOL_VERSION = "2.3.0"
+TOOL_VERSION = "2.3.1"
 SCHEMA_VERSION = "2"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1280,20 +1281,45 @@ def _finding(category, severity, title, detail, raw_data=None):
     }
 
 
+def _norm_path(p) -> str:
+    return os.path.normcase(os.path.normpath(p)) if p else ""
+
+
+def _self_pid_set(processes, own_pid=None, own_exe=None) -> set:
+    """掃描工具自身的 PID 集合（用於排除「可疑路徑」自我誤報）。
+
+    只信任 PID，不信任程序名稱：名稱含 "h2c_pcseccheck" 就放行的話，惡意程式改個檔名
+    即可躲過可疑路徑檢查。
+    - 自身：os.getpid()。以原始碼執行或 exe 被改名，PID 都對得上。
+    - 父程序：onefile 打包在 Windows 是「bootloader 母程序 + app 子程序」同一支 exe。
+      只有父程序的執行路徑與自身相同時才納入；否則父程序是啟動本工具的 shell 或其他程式，
+      不應因此豁免檢查。
+    """
+    own_pid = os.getpid() if own_pid is None else own_pid
+    own_exe = sys.executable if own_exe is None else own_exe
+    pids = {own_pid}
+    by_pid = {p.get("PID"): p for p in processes if p.get("PID")}
+    me = by_pid.get(own_pid)
+    if not me:
+        return pids
+    own_paths = {_norm_path(own_exe), _norm_path(me.get("執行路徑"))} - {""}
+    parent = by_pid.get(me.get("父PID"))
+    if parent and _norm_path(parent.get("執行路徑")) in own_paths:
+        pids.add(parent.get("PID"))
+    return pids
+
+
 def _analyze_processes(processes, process_hashes):
     findings = []
     pid_map = {p["PID"]: (p.get("程序名稱") or "").lower()
                for p in processes if p.get("PID")}
 
-    # 排除掃描工具自身：常從 Downloads/桌面/暫存 執行，會觸發「可疑路徑」自我誤報；
-    # onefile 打包在 Windows 為「bootloader 母程序 + app 子程序」兩支同名，故 PID 取自身
-    # 與父程序，另以名稱子字串兜底（涵蓋以原始碼執行、或被改名的情況）。
-    _self_pid  = os.getpid()
-    _self_ppid = next((p.get("父PID") for p in processes if p.get("PID") == _self_pid), None)
-    _self_pids = {_self_pid, _self_ppid}
+    # 排除掃描工具自身：常從 Downloads/桌面/暫存 執行，會觸發「可疑路徑」自我誤報。
+    # 只以 PID 判定，不看程序名稱（名稱可偽造，見 _self_pids）。
+    _self_pids = _self_pid_set(processes)
 
-    def _is_self(pid, name):
-        return pid in _self_pids or "h2c_pcseccheck" in (name or "")
+    def _is_self(pid):
+        return pid in _self_pids
     _known_no_path = {
         # Windows 核心虛擬化安全（VBS / Credential Guard，VTL1 隔離，路徑不可見）
         "lsaiso.exe",
@@ -1330,7 +1356,7 @@ def _analyze_processes(processes, process_hashes):
         ctx = _proc_context(pid, parent_pid, parent_name)
 
         # 可疑路徑（掃描工具自身除外）
-        if path and _SUSPICIOUS_PATHS.search(path) and not _is_self(pid, name):
+        if path and _SUSPICIOUS_PATHS.search(path) and not _is_self(pid):
             findings.append(_finding(
                 "suspicious_process", 3,
                 f"程序執行於可疑路徑: {proc['程序名稱']}",

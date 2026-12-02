@@ -2,6 +2,20 @@
 
 格式依 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。v2.1.0 以前的變更請見 `git log` 與 `docs/dev-log/`。
 
+## [2.3.1] — 2026-12-02
+
+### Security
+- **Windows：修正掃描工具自我排除可被檔名偽造繞過**。原本程序名稱只要含 `h2c_pcseccheck`
+  就跳過「程序執行於可疑路徑」檢查，惡意程式取名 `h2c_pcseccheck_xxx.exe` 放在 Temp / Downloads
+  即可不被標示。現在只以 PID 判定（`_self_pid_set()`）：自身 PID，以及執行路徑與自身相同的父程序
+  （onefile 的 bootloader 母程序）。父程序若是其他程式（啟動本工具的 shell / launcher）不再一併豁免。
+
+### Tests
+- `tests/test_win_pure.py` 新增 5 項（檔名偽造仍被標示、onefile 母子程序、無關父程序、改名 exe、自身不誤報）。
+
+### 待辦
+- `dist/H2C_PcSecCheck.exe` 尚未重建，需執行 `pyinstaller H2C_PcSecCheck.spec --noconfirm` 後提交。
+
 ## [2.3.0] — 2026-11-30
 
 ### Added
