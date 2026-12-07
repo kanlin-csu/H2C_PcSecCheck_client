@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+# 編譯產物不進 repo；exe 由 GitHub Releases 提供
+dist/
+build/
+report/
+.venv/
+venv/
+
+# PyInstaller build artifacts
+build/
+*.spec.bak
+*.pkg
+
+# Generated reports (produced when running the EXE)
+*.h2cpc.zip
+*.html
+*.xlsx
+*.json
+__pycache__/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.suo
+*.user
