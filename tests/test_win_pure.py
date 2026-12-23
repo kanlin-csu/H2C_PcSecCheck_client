@@ -201,3 +201,68 @@ def test_defender_extra_findings():
     assert len([x for x in g if x["category"] == "defender_exclusion"]) == 2
     # 欄位不存在（舊 client / 取不到）→ 不判
     assert m._analyze_defender_extra({"AntivirusEnabled": True}, False) == []
+
+
+# ---- SecurityCenter2 防毒產品（取自實機：同一產品多筆殘留註冊、狀態碼）----
+def _sc(name, state, exe, exists, ver=""):
+    return {"displayName": name, "productState": state, "exe": exe, "exeExists": exists, "version": ver}
+
+
+def test_normalize_security_center_decodes_and_marks_stale():
+    rows = [
+        _sc("Sophos Intercept X", 266240, r"C:\Program Files\Sophos\SEDService.exe", False),
+        _sc("Sophos Intercept X", 266240, r"C:\Program Files\Sophos\SEDService.exe", False),   # 重複註冊
+        _sc("Windows Defender", 393472, r"C:\ProgramData\MsMpeng.exe", True, "4.18"),
+        _sc("CrowdStrike Falcon Sensor", 266240, r"C:\Program Files\CrowdStrike\CSFalconService.exe", True, "7.1"),
+    ]
+    out = m._normalize_security_center(rows)
+    assert len(out) == 3                                    # 重複者去重
+    sophos = next(p for p in out if p["name"].startswith("Sophos"))
+    assert sophos["stale"] is True
+    cs = next(p for p in out if p["name"].startswith("CrowdStrike"))
+    assert (cs["enabled"], cs["sig_uptodate"], cs["stale"], cs["version"]) == (True, True, False, "7.1")
+    wd = next(p for p in out if p["is_defender"])
+    assert wd["enabled"] is False                           # 0x060100 = 關閉
+    assert m._normalize_security_center([_sc("X", 266256, "a", True)])[0]["sig_uptodate"] is False   # 0x041010
+
+
+def _live(name, enabled=True, uptodate=True, defender=False, stale=False):
+    return {"name": name, "is_defender": defender, "enabled": enabled, "sig_uptodate": uptodate,
+            "stale": stale, "exe": "x", "version": "", "product_state": 0}
+
+
+def test_security_center_defender_off_but_crowdstrike_on_is_ok():
+    info = {"SecurityCenterAV": [_live("Windows Defender", enabled=False, defender=True),
+                                 _live("CrowdStrike Falcon Sensor")]}
+    assert m._analyze_security_center(info) == []
+
+
+def test_security_center_all_off_is_high():
+    info = {"SecurityCenterAV": [_live("Windows Defender", enabled=False, defender=True),
+                                 _live("CrowdStrike Falcon Sensor", enabled=False)]}
+    f = m._analyze_security_center(info)
+    assert [x["severity"] for x in f] == [3]
+
+
+def test_security_center_defender_only_off_is_not_this_rule():
+    """沒有第三方防毒時，Defender 關閉由既有規則處理，這裡不重複判。"""
+    info = {"SecurityCenterAV": [_live("Windows Defender", enabled=False, defender=True)]}
+    assert m._analyze_security_center(info) == []
+
+
+def test_security_center_stale_listed_as_info_and_ignored_for_judgement():
+    info = {"SecurityCenterAV": [_live("Sophos Intercept X", enabled=True, stale=True),
+                                 _live("Windows Defender", enabled=True, defender=True)]}
+    f = m._analyze_security_center(info)
+    assert [x["severity"] for x in f] == [0] and "Sophos" in f[0]["title"]
+
+
+def test_security_center_sole_third_party_outdated_is_medium():
+    info = {"SecurityCenterAV": [_live("Windows Defender", enabled=False, defender=True),
+                                 _live("ESET", uptodate=False)]}
+    assert [x["severity"] for x in m._analyze_security_center(info)] == [2]
+
+
+def test_security_center_unknown_when_missing():
+    assert m._analyze_security_center({}) == []                      # Server 或查詢失敗
+    assert m._analyze_security_center({"SecurityCenterAV": None}) == []

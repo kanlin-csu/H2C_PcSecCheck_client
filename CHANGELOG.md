@@ -3,7 +3,21 @@
 格式依 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。本 repo 於 2026-12-07 以 v2.3.1 的內容重新建立，只保留目前版本的原始碼；先前的提交歷史與開發紀錄不在此 repo。
 編譯好的 `H2C_PcSecCheck.exe` 不再放進 repo，改由 [Releases](https://github.com/kanlin-csu/H2C_PcSecCheck_client/releases) 提供（附 SHA-256）。
 
+## [2.3.3] — 2026-12-23
+
+### Added
+- **Windows：系統安全中心（SecurityCenter2）防毒清單**，放在 `Windows_Defender[0].SecurityCenterAV`。每個產品記名稱、是否開啟、病毒碼是否最新（由 `productState` 解碼）、執行檔版本、是否殘留。
+  - **殘留註冊**：系統安全中心不會清掉已解除安裝的產品（實測同一產品有 5 筆舊註冊），以報告用執行檔是否還在磁碟上判定，標為殘留；以 (名稱, 執行檔) 去重。
+  - 判定：任一防毒作用中就不判停用（例：Defender 關閉、CrowdStrike 運作中屬正常）；有第三方防毒但全部停用 → High；唯一作用中的第三方病毒碼過期 → Medium；殘留 → Info（不計分）。
+  - 版本取自執行檔的檔案版本，**不是病毒碼日期**（系統安全中心沒有這個欄位）。
+  - Windows Server 沒有此命名空間：欄位省略，視為無法取得，不判違規。
+
+### Tests
+- 新增 7 組（狀態碼解碼、殘留與去重、Defender 關閉＋第三方運作中、全部停用、殘留不參與判定、唯一第三方病毒碼過期、欄位缺失）。已在實機驗證：5 筆 Sophos 殘留去重為 1 筆並標為殘留，CrowdStrike 版本正確取得。
+
 ## [2.3.2] — 2026-12-23
+
+> 2.3.2 只推上 repo，exe 未發行；請直接使用 2.3.3。
 
 ### Added
 - **Windows：Defender 掃描時間**。`Get-MpComputerStatus` 新增 `FullScanEndTime`、`QuickScanEndTime`、`FullScanAge`、`QuickScanAge`（欄位沿用 Defender 原名，供 TACCST 表六「完整掃描日期」與「未定期全掃」判定）。時間統一為 `YYYY-MM-DD HH:MM:SS`，從未掃描為空字串；Age 原樣保留（4294967295 = 從未）。

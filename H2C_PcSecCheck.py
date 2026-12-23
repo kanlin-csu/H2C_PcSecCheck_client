@@ -39,7 +39,7 @@ from openpyxl import Workbook
 
 from h2c_scoring import SCORING_VERSION, host_score  # 與 VANS 共用的計分模組
 
-TOOL_VERSION = "2.3.2"
+TOOL_VERSION = "2.3.3"
 SCHEMA_VERSION = "2"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -429,7 +429,79 @@ def _risky_exclusion_reason(kind, value):
     return None
 
 
+def _normalize_security_center(rows):
+    """正規化 SecurityCenter2 AntiVirusProduct（純函式）。
+
+    - productState 解碼：& 0x1000 = 防護開啟、& 0x10 = 病毒碼過期（例：0x041000 開啟且最新、0x060100 關閉）。
+    - SecurityCenter 不會自動清掉已解除安裝的產品（實測同一產品可有 5 筆舊註冊），
+      所以以「報告用執行檔是否還在磁碟上」判定殘留 → stale=True。
+    - 以 (名稱, 執行檔) 去重。版本取自該執行檔的檔案版本，非病毒碼日期（SecurityCenter 不提供）。
+    """
+    if isinstance(rows, dict):
+        rows = [rows]
+    out, seen = [], set()
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("displayName") or "").strip()
+        if not name:
+            continue
+        exe = str(r.get("exe") or "").strip()
+        key = (name.lower(), exe.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            state = int(r.get("productState") or 0)
+        except (TypeError, ValueError):
+            state = 0
+        exists = bool(r.get("exeExists"))
+        out.append({
+            "name": name,
+            "is_defender": name.lower() in ("windows defender", "microsoft defender antivirus"),
+            "enabled": bool(state & 0x1000),
+            "sig_uptodate": not bool(state & 0x10),
+            "product_state": state,
+            "exe": exe,
+            "version": str(r.get("version") or "").strip(),
+            "stale": not exists,
+        })
+    return out
+
+
+def get_security_center_av():
+    """讀 root\\SecurityCenter2 的防毒產品。Windows Server 沒有此命名空間 → 回 None（未知，不判違規）。"""
+    ps_cmd = r"""
+$r = Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop | ForEach-Object {
+    $p = [Environment]::ExpandEnvironmentVariables([string]$_.pathToSignedReportingExe)
+    $ex = $false; $ver = ''
+    if ($p -and (Test-Path -LiteralPath $p)) {
+        $ex = $true
+        try { $vi = (Get-Item -LiteralPath $p).VersionInfo; $ver = $vi.FileVersion; if (-not $ver) { $ver = $vi.ProductVersion } } catch {}
+    }
+    [PSCustomObject]@{ displayName = $_.displayName; productState = [int]$_.productState;
+                       exe = $p; exeExists = $ex; version = $ver }
+}
+if ($null -eq $r) { '[]' } else { ConvertTo-Json -InputObject @($r) }
+"""
+    try:
+        out = run_powershell(ps_cmd)
+        if not out or not out.strip():
+            return None
+        return _normalize_security_center(json.loads(out))
+    except Exception:
+        return None
+
+
 def get_defender_info():
+    data = _get_defender_core()
+    sc = get_security_center_av()
+    if sc is not None and data and isinstance(data[0], dict):
+        data[0]["SecurityCenterAV"] = sc    # 欄位不存在 = 無法取得（Server 或查詢失敗）
+    return data
+
+
+def _get_defender_core():
     ps_cmd = r"""
 Get-MpComputerStatus |
 Select-Object AMProductVersion, AMServiceVersion,
@@ -1840,6 +1912,50 @@ def _analyze_defender_extra(info, has_third_party):
     return findings
 
 
+def _analyze_security_center(info):
+    """SecurityCenter2 防毒產品判定（純函式）。欄位不存在 → 不判（Server 或查詢失敗）。
+
+    - 殘留（執行檔已不在）→ Info，只提醒，不計分、不參與下面判定。
+    - 至少一個已安裝的第三方防毒，且所有已安裝防毒（含 Defender）都停用 → High。
+    - 唯一作用中的防毒是第三方且病毒碼過期 → Medium。
+    - 只要有任一作用中的防毒就不判停用違規（例：Defender 關閉、CrowdStrike 運作中屬正常配置）。
+    """
+    products = info.get("SecurityCenterAV")
+    if not isinstance(products, list):
+        return []
+    findings = []
+    stale = [p for p in products if p.get("stale")]
+    live = [p for p in products if not p.get("stale")]
+    active = [p for p in live if p.get("enabled")]
+    third = [p for p in live if not p.get("is_defender")]
+
+    if stale:
+        names = "、".join(sorted({p["name"] for p in stale}))
+        findings.append(_finding(
+            "endpoint_protection", 0,
+            f"防毒註冊殘留：{names}",
+            f"系統安全中心仍登錄 {len(stale)} 筆已解除安裝的防毒產品（執行檔已不存在）。"
+            "可能是舊防毒未移除乾淨，建議確認。",
+            {"stale": [{"name": p["name"], "exe": p["exe"]} for p in stale]},
+        ))
+    if third and live and not active:
+        names = "、".join(p["name"] for p in third)
+        findings.append(_finding(
+            "endpoint_protection", 3,
+            "所有已安裝的防毒軟體皆已停用",
+            f"系統安全中心顯示 {names}（及 Defender）均未啟用，主機目前沒有作用中的防毒保護。",
+            {"products": [{"name": p["name"], "enabled": p["enabled"]} for p in live]},
+        ))
+    elif len(active) == 1 and not active[0].get("is_defender") and not active[0].get("sig_uptodate"):
+        findings.append(_finding(
+            "endpoint_protection", 2,
+            f"防毒病毒碼過期：{active[0]['name']}",
+            f"{active[0]['name']} 是唯一作用中的防毒，系統安全中心回報病毒碼已過期。",
+            {"name": active[0]["name"], "product_state": active[0].get("product_state")},
+        ))
+    return findings
+
+
 def _analyze_defender(defender_info, programs=None):
     findings = []
     if not defender_info:
@@ -1881,6 +1997,7 @@ def _analyze_defender(defender_info, programs=None):
             ))
 
     findings.extend(_analyze_defender_extra(info, bool(third_party_av)))
+    findings.extend(_analyze_security_center(info))
 
     last_updated = info.get("AntivirusSignatureLastUpdated", "") or ""
     updated_dt = _parse_ps_date(last_updated)
