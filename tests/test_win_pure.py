@@ -135,3 +135,69 @@ def test_self_process_not_flagged(monkeypatch):
     monkeypatch.setattr(m.os, "getpid", lambda: 200)
     monkeypatch.setattr(m.sys, "executable", exe)
     assert _suspicious_path_titles(m._analyze_processes(procs, [])) == []
+
+
+def test_normalize_defender_scan_times():
+    d = m._normalize_defender({
+        "AntivirusSignatureLastUpdated": "/Date(1789247217000)/",
+        "FullScanEndTime": "2026-11-20T03:00:00",
+        "QuickScanEndTime": None,
+        "FullScanAge": 33, "QuickScanAge": 4294967295,
+    })[0]
+    assert d["FullScanEndTime"] == "2026-11-20 03:00:00"
+    assert d["QuickScanEndTime"] == ""                 # 從未掃描
+    assert d["FullScanAge"] == 33 and d["QuickScanAge"] == 4294967295   # Age 原樣保留
+    assert d["AntivirusSignatureLastUpdated"][:2] == "20"
+
+
+def test_normalize_defender_sentinel_and_unparsable():
+    d = m._normalize_defender([{"FullScanEndTime": "1601-01-01 00:00:00",
+                                "QuickScanEndTime": "奇怪格式"}])[0]
+    assert d["FullScanEndTime"] == ""                  # 1601 哨兵 → 從未
+    assert d["QuickScanEndTime"] == "奇怪格式"          # 無法解析不丟資料
+    assert "FullScanEndTime" not in m._normalize_defender({"AMProductVersion": "x"})[0]
+
+
+@pytest.mark.parametrize("kind,val,risky", [
+    ("ExclusionPath", "C:\\", True),
+    ("ExclusionPath", "c:", True),
+    ("ExclusionPath", r"C:\Users\bob\Downloads", True),
+    ("ExclusionPath", r"C:\Users\bob\AppData\Local\x", True),
+    ("ExclusionPath", r"%TEMP%\foo", True),
+    ("ExclusionPath", r"C:\Users\Public", True),
+    ("ExclusionPath", r"C:\Users", True),
+    ("ExclusionPath", r"D:\Data\Public", False),
+    ("ExclusionPath", r"C:\Program Files\Vendor\App", False),
+    ("ExclusionPath", r"C:\Temperature\logs", False),      # 目錄名含 temp 字樣但非 Temp
+    ("ExclusionExtension", ".exe", True),
+    ("ExclusionExtension", "ps1", True),
+    ("ExclusionExtension", ".log", False),
+    ("ExclusionProcess", r"C:\Windows\System32\mshta.exe", True),
+    ("ExclusionProcess", "backup.exe", False),
+])
+def test_risky_exclusion_reason(kind, val, risky):
+    assert (m._risky_exclusion_reason(kind, val) is not None) is risky
+
+
+def test_defender_pref_non_admin_is_unavailable_not_clean():
+    p = m._normalize_defender_pref({"ExclusionPath": ["N/A: Must be an administrator to view exclusions"],
+                                    "ExclusionExtension": None, "MAPSReporting": 2})
+    assert p["ExclusionsAvailable"] is False and p["ExclusionPath"] == []
+    # 無法取得 → 不產生排除項 finding
+    assert m._analyze_defender_extra({**p, "AntivirusEnabled": True}, False) == []
+
+
+def test_defender_extra_findings():
+    info = {"AntivirusEnabled": True, "ExclusionsAvailable": True,
+            "ExclusionPath": [r"C:\Users\a\Downloads", r"D:\App"],
+            "ExclusionExtension": [".exe"], "ExclusionProcess": [],
+            "IsTamperProtected": False, "MAPSReporting": 0}
+    f = m._analyze_defender_extra(info, False)
+    assert sorted(x["severity"] for x in f if x["category"] == "defender_exclusion") == [3, 3]
+    assert {x["severity"] for x in f if x["category"] == "endpoint_protection"} == {2, 1}
+    # 有第三方防毒：不判 Tamper / MAPS（Defender 可能是被動模式），但排除項仍判
+    g = m._analyze_defender_extra(info, True)
+    assert not [x for x in g if x["category"] == "endpoint_protection"]
+    assert len([x for x in g if x["category"] == "defender_exclusion"]) == 2
+    # 欄位不存在（舊 client / 取不到）→ 不判
+    assert m._analyze_defender_extra({"AntivirusEnabled": True}, False) == []

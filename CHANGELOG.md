@@ -3,6 +3,15 @@
 格式依 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。本 repo 於 2026-12-07 以 v2.3.1 的內容重新建立，只保留目前版本的原始碼；先前的提交歷史與開發紀錄不在此 repo。
 編譯好的 `H2C_PcSecCheck.exe` 不再放進 repo，改由 [Releases](https://github.com/kanlin-csu/H2C_PcSecCheck_client/releases) 提供（附 SHA-256）。
 
+## [Unreleased]
+
+### Added
+- **Windows：Defender 掃描時間**。`Get-MpComputerStatus` 新增 `FullScanEndTime`、`QuickScanEndTime`、`FullScanAge`、`QuickScanAge`（欄位沿用 Defender 原名，供 TACCST 表六「完整掃描日期」與「未定期全掃」判定）。時間統一為 `YYYY-MM-DD HH:MM:SS`，從未掃描為空字串；Age 原樣保留（4294967295 = 從未）。
+- **Windows：Defender 排除項、Tamper Protection、雲端防護**。新增 `ExclusionPath` / `ExclusionExtension` / `ExclusionProcess`（完整內容）、`IsTamperProtected`、`MAPSReporting`、`CloudBlockLevel`。
+  - 高風險排除項 → High：整個磁碟機、Temp / Downloads / AppData / 桌面 / 使用者目錄、可執行副檔名（exe、dll、ps1…）、常被濫用的程序（powershell、mshta…）。
+  - 非系統管理員執行時 Defender 不提供排除項 → 記 `ExclusionsAvailable=False`，不判違規。
+  - Tamper 未啟用 → Medium、MAPS 關閉 → Low，僅在無第三方防毒且欄位存在時判定。
+
 ## [2.3.1] — 2026-12-02
 
 ### Security

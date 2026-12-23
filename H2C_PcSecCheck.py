@@ -335,32 +335,134 @@ def get_system_info():
     return data
 
 
+# Defender 掃描時間欄位：正規化為 "YYYY-MM-DD HH:MM:SS"；從未掃描 → ""
+_DEFENDER_DATE_KEYS = ("AntivirusSignatureLastUpdated", "FullScanEndTime", "QuickScanEndTime")
+
+
+def _normalize_defender(data):
+    """正規化 Get-MpComputerStatus 輸出（純函式，便於測試）。
+
+    - DateTime 物件展開、/Date(ms)/ 轉 ISO。
+    - 掃描時間為空或 1601/1970 這類「從未發生」的哨兵值 → ""（VANS 以空值判定從未掃描）。
+    - FullScanAge / QuickScanAge 原樣保留；4294967295 代表從未掃描，由 VANS 端解讀。
+    """
+    if isinstance(data, dict):
+        data = [data]
+    for item in data:
+        for k, v in list(item.items()):
+            if isinstance(v, dict) and "DateTime" in v:
+                item[k] = v["DateTime"]
+        for key in _DEFENDER_DATE_KEYS:
+            if key not in item:
+                continue
+            dt = _parse_ps_date(item.get(key))
+            raw = item.get(key)
+            if dt is None:
+                # 空值 → ""；無法解析的非空值保留原樣（不丟資料）
+                item[key] = "" if raw in (None, "") else raw
+            elif dt.year < 2000:
+                item[key] = ""
+            else:
+                item[key] = dt.strftime("%Y-%m-%d %H:%M:%S")
+    return data
+
+
+_EXCL_KEYS = ("ExclusionPath", "ExclusionExtension", "ExclusionProcess")
+
+
+def _normalize_defender_pref(pref):
+    """正規化 Get-MpPreference 輸出（純函式）：排除項統一為字串清單。
+
+    非系統管理員時 Defender 回傳 "N/A: Must be an administrator ..." → 清單清空，
+    並設 ExclusionsAvailable=False，讓分析端判「無法取得」而非「無排除」。
+    """
+    out = {}
+    available = True
+    for k in _EXCL_KEYS:
+        v = pref.get(k)
+        if v is None or v == "":
+            v = []
+        elif isinstance(v, str):
+            v = [v]
+        v = [str(x).strip() for x in v if str(x).strip()]
+        if any(x.upper().startswith("N/A") for x in v):
+            available = False
+            v = []
+        out[k] = v
+    out["ExclusionsAvailable"] = available
+    for k in ("MAPSReporting", "CloudBlockLevel"):
+        if pref.get(k) is not None:
+            out[k] = pref[k]
+    return out
+
+
+_RISKY_EXCL_DIRS = {"temp", "tmp", "downloads", "appdata", "desktop"}
+_RISKY_EXCL_ENV = ("%temp%", "%tmp%", "%appdata%", "%localappdata%", "%userprofile%", "%public%")
+_RISKY_EXCL_EXT = {"exe", "dll", "ps1", "bat", "cmd", "vbs", "js", "scr", "com", "msi", "hta", "jar"}
+_RISKY_EXCL_PROC = {"powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+                    "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe"}
+
+
+def _risky_exclusion_reason(kind, value):
+    """單一排除項是否高風險；是 → 回傳原因字串，否 → None（純函式）。"""
+    v = str(value or "").strip().lower().replace("/", "\\")
+    if not v:
+        return None
+    if kind == "ExclusionExtension":
+        ext = v.lstrip("*").lstrip(".")
+        return f"排除可執行副檔名 .{ext}" if ext in _RISKY_EXCL_EXT else None
+    if kind == "ExclusionProcess":
+        name = v.rsplit("\\", 1)[-1]
+        return f"排除常被濫用的程序 {name}" if name in _RISKY_EXCL_PROC else None
+    # ExclusionPath
+    if v in ("*", "\\") or re.fullmatch(r"[a-z]:\\?\*?", v) or v.rstrip("\\") == "%systemdrive%":
+        return "排除整個磁碟機"
+    if any(v.startswith(e) for e in _RISKY_EXCL_ENV):
+        return "排除使用者可寫的暫存或設定檔目錄"
+    segs = [x for x in v.split("\\") if x]
+    if any(x in _RISKY_EXCL_DIRS for x in segs):
+        return "排除 Temp、Downloads、AppData 或桌面等使用者可寫目錄"
+    if segs and segs[-1] == "users":
+        return "排除整個使用者目錄"
+    if len(segs) >= 2 and segs[-2] == "users" and segs[-1] == "public":
+        return "排除公用目錄"
+    return None
+
+
 def get_defender_info():
     ps_cmd = r"""
 Get-MpComputerStatus |
 Select-Object AMProductVersion, AMServiceVersion,
     AntispywareSignatureVersion, AntivirusSignatureVersion,
     AntivirusEnabled, AntispywareEnabled, RealTimeProtectionEnabled,
-    AntivirusSignatureLastUpdated |
+    AntivirusSignatureLastUpdated,
+    FullScanEndTime, QuickScanEndTime, FullScanAge, QuickScanAge,
+    IsTamperProtected |
 ConvertTo-Json
 """
     result_json = run_powershell(ps_cmd)
     try:
-        data = json.loads(result_json)
-        if isinstance(data, dict):
-            data = [data]
-        for item in data:
-            for k, v in item.items():
-                if isinstance(v, dict) and "DateTime" in v:
-                    item[k] = v["DateTime"]
-            # 病毒碼更新時間常為 /Date(ms)/（PS 5.1 ConvertTo-Json），正規化為 ISO 日期
-            raw = item.get("AntivirusSignatureLastUpdated")
-            dt = _parse_ps_date(raw)
-            if dt is not None:
-                item["AntivirusSignatureLastUpdated"] = dt.strftime("%Y-%m-%d %H:%M:%S")
-        return data
+        data = _normalize_defender(json.loads(result_json))
     except Exception:
         return [{"AMProductVersion": "無法取得", "AntivirusEnabled": "未知"}]
+    # 排除項與雲端防護在 Get-MpPreference；非系統管理員時排除項會是 "N/A: Must be an administrator"
+    pref_cmd = r"""
+$p = Get-MpPreference
+[PSCustomObject]@{
+    ExclusionPath      = @($p.ExclusionPath)
+    ExclusionExtension = @($p.ExclusionExtension)
+    ExclusionProcess   = @($p.ExclusionProcess)
+    MAPSReporting      = $p.MAPSReporting
+    CloudBlockLevel    = $p.CloudBlockLevel
+} | ConvertTo-Json
+"""
+    try:
+        pref = json.loads(run_powershell(pref_cmd))
+        if isinstance(pref, dict) and data:
+            data[0].update(_normalize_defender_pref(pref))
+    except Exception:
+        pass   # 取不到就不帶欄位，分析端視為「未知」，不判違規
+    return data
 
 
 def get_installed_updates():
@@ -1701,6 +1803,43 @@ def _has_third_party_av(programs: list) -> str | None:
     return None
 
 
+def _analyze_defender_extra(info, has_third_party):
+    """Defender 排除項、Tamper Protection、雲端防護（純函式）。
+
+    - 風險排除項 → High(3)；一般排除項只留在 report，不產生 finding。
+    - 排除項無法取得（非系統管理員）→ 不判違規。
+    - Tamper / 雲端防護只在 Defender 為主要防毒、且欄位確實存在時判定（不確定一律降級）。
+    """
+    findings = []
+    if info.get("ExclusionsAvailable") is not False:
+        for kind in _EXCL_KEYS:
+            for val in info.get(kind) or []:
+                reason = _risky_exclusion_reason(kind, val)
+                if reason:
+                    findings.append(_finding(
+                        "defender_exclusion", 3,
+                        f"Defender 高風險排除項：{val}",
+                        f"{reason}。惡意程式常把自身所在位置加入排除以躲避掃描，請確認是否為合法設定。",
+                        {kind: val},
+                    ))
+    if not has_third_party and str(info.get("AntivirusEnabled", "True")).lower() != "false":
+        if info.get("IsTamperProtected") is False:
+            findings.append(_finding(
+                "endpoint_protection", 2,
+                "Defender 防竄改保護（Tamper Protection）未啟用",
+                "IsTamperProtected = False，惡意程式或使用者可直接關閉 Defender 防護。",
+                {"IsTamperProtected": False},
+            ))
+        if info.get("MAPSReporting") == 0:
+            findings.append(_finding(
+                "endpoint_protection", 1,
+                "Defender 雲端防護（MAPS）未啟用",
+                "MAPSReporting = 0，缺少雲端即時信譽查詢，對新型威脅偵測力較弱。",
+                {"MAPSReporting": 0},
+            ))
+    return findings
+
+
 def _analyze_defender(defender_info, programs=None):
     findings = []
     if not defender_info:
@@ -1740,6 +1879,8 @@ def _analyze_defender(defender_info, programs=None):
                 "RealTimeProtectionEnabled = False，且未發現其他防毒軟體。",
                 info,
             ))
+
+    findings.extend(_analyze_defender_extra(info, bool(third_party_av)))
 
     last_updated = info.get("AntivirusSignatureLastUpdated", "") or ""
     updated_dt = _parse_ps_date(last_updated)
