@@ -3,6 +3,13 @@
 格式依 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。本 repo 於 2026-12-07 以 v2.3.1 的內容重新建立，只保留目前版本的原始碼；先前的提交歷史與開發紀錄不在此 repo。
 編譯好的 `H2C_PcSecCheck.exe` 不再放進 repo，改由 [Releases](https://github.com/kanlin-csu/H2C_PcSecCheck_client/releases) 提供（附 SHA-256）。
 
+## [2.3.4] — 2026-12-23
+
+### Fixed
+- **Defender 排除項：管理員身分下沒有排除項時被當成一筆「None」排除項**。Defender 此時回傳字串 `"None"` 而非空陣列，
+  實機（管理員、新版 exe）上傳 VANS 後才發現。現在 `"None"` 視為無排除項。不影響 finding 判定（`None` 不是風險路徑），
+  但會在 VANS 存入假的排除項。2.3.3 只在本機建置，未發行，請直接用 2.3.4。
+
 ## [2.3.3] — 2026-12-23
 
 ### Added

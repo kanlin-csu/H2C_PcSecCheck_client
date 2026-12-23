@@ -39,7 +39,7 @@ from openpyxl import Workbook
 
 from h2c_scoring import SCORING_VERSION, host_score  # 與 VANS 共用的計分模組
 
-TOOL_VERSION = "2.3.3"
+TOOL_VERSION = "2.3.4"
 SCHEMA_VERSION = "2"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -385,6 +385,8 @@ def _normalize_defender_pref(pref):
         elif isinstance(v, str):
             v = [v]
         v = [str(x).strip() for x in v if str(x).strip()]
+        # 管理員身分下沒有排除項時，Defender 回傳字串 "None"（不是空陣列）
+        v = [x for x in v if x.lower() != "none"]
         if any(x.upper().startswith("N/A") for x in v):
             available = False
             v = []

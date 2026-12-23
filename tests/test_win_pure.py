@@ -266,3 +266,12 @@ def test_security_center_sole_third_party_outdated_is_medium():
 def test_security_center_unknown_when_missing():
     assert m._analyze_security_center({}) == []                      # Server 或查詢失敗
     assert m._analyze_security_center({"SecurityCenterAV": None}) == []
+
+
+def test_defender_pref_none_string_means_no_exclusions():
+    """實測：管理員身分且沒有排除項時，Defender 回傳字串 "None"，不是空陣列。"""
+    p = m._normalize_defender_pref({"ExclusionPath": ["None"], "ExclusionExtension": "None",
+                                    "ExclusionProcess": ["None", r"C:\x\a.exe"], "MAPSReporting": 2})
+    assert p["ExclusionsAvailable"] is True
+    assert p["ExclusionPath"] == [] and p["ExclusionExtension"] == []
+    assert p["ExclusionProcess"] == [r"C:\x\a.exe"]
