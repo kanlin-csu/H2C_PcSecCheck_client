@@ -39,7 +39,7 @@ from openpyxl import Workbook
 
 from h2c_scoring import SCORING_VERSION, host_score  # 與 VANS 共用的計分模組
 
-TOOL_VERSION = "2.3.1"
+TOOL_VERSION = "2.3.2"
 SCHEMA_VERSION = "2"
 
 # ─────────────────────────────────────────────────────────────────────────────
